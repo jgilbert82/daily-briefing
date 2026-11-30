@@ -733,8 +733,8 @@ TASK_VIEW_JS = r"""
     var attrs = ' target="_blank" rel="noopener noreferrer"';  // tvToggle ignores clicks on links
     out += '<a class="tv-open-email" href="' + esc(t.link) + '"' + attrs + '>Open email ↗</a>';
     if (q && !/^https:\/\/mail\.google\.com\//i.test(t.link))
-      out += '<a class="tv-find-email" href="' + esc('https://outlook.office.com/mail/deeplink/search?query=' + encodeURIComponent(q)) + '"' +
-             ' data-q="' + esc(q) + '" onclick="tvCopySubject(this)"' + attrs + '>Find in Outlook ↗</a>';
+      out += '<a class="tv-find-email" href="' + 'https://outlook.office.com/mail/' + '"' +
+             ' data-q="' + esc(q) + '" onclick="tvCopySubject(this)"' + attrs + ' title="Copies the subject and opens Outlook: paste it into the search box">Copy subject &amp; open Outlook ↗</a>';
     return out ? '<div class="tv-links">' + out + '</div>' : '';
   }
   function row(t, compact) {
@@ -886,10 +886,10 @@ TASK_VIEW_JS = r"""
     if (t.status === 'Done') t.gone = true;
     fadeThenRender(id);
   };
-  // Outlook on the web has no documented search link, so the subject is also put on the
-  // clipboard: if Outlook opens without searching, paste it into its search box.
+  // Outlook on the web has no working search link (?query= is ignored, deeplink/search hangs),
+  // so the click copies the subject and opens Outlook; paste it into its search box.
   window.tvCopySubject = function (a) {
-    var q = a.getAttribute('data-q') || '', label = 'Find in Outlook ↗';
+    var q = a.getAttribute('data-q') || '', label = 'Copy subject & open Outlook ↗';
     function done(ok) {
       a.textContent = ok ? 'Subject copied, paste into Outlook search (Ctrl+V)' : label;
       setTimeout(function () { a.textContent = label; }, 6000);
