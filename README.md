@@ -38,12 +38,13 @@ This opens a browser, asks you to sign in, and prints a JSON blob with your cred
 
 Go to your repo → **Settings → Secrets and variables → Actions → New repository secret**
 
-Add these two secrets:
+Add these secrets:
 
 | Secret name | Value |
 |---|---|
 | `GOOGLE_CREDENTIALS_JSON` | The full JSON from step 2b |
 | `ANTHROPIC_API_KEY` | Your Anthropic API key from [console.anthropic.com](https://console.anthropic.com) |
+| `BRIEFING_CALENDARS` | One line of JSON with your calendar IDs: `{"work":"…","family":"…","tania":"…","personal":"…"}` |
 
 ### 4. Push these files
 

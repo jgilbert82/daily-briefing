@@ -33,6 +33,8 @@ def _calendar_ids():
         cfg = json.loads(raw) if raw else {}
     except ValueError:
         cfg = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     missing = [k for k in ("work", "family", "tania", "personal") if not cfg.get(k)]
     if missing:
         raise SystemExit(
@@ -243,6 +245,12 @@ def fetch_client_names():
     return names
 
 
+# Only real mailbox links become "Open email" buttons (task data is written by
+# an LLM from email content, so an arbitrary https link is not trusted).
+EMAIL_LINK_RE = re.compile(
+    r"https://(outlook\.office365\.com|outlook\.office\.com|outlook\.live\.com|mail\.google\.com)/",
+    re.IGNORECASE)
+
 # ── TASKS ─────────────────────────────────────────────────────────────────────
 
 def fetch_tasks():
@@ -285,9 +293,9 @@ def fetch_tasks():
 
         # Original email (Outlook / Gmail) for the click-to-expand links; https only.
         link    = (f.get("Original Email Link") or "").strip()
-        if not link.lower().startswith("https://"):
+        if not EMAIL_LINK_RE.match(link):
             link = ""
-        subject = (f.get("Subject") or "").strip()
+        subject = (f.get("Subject") or "").strip() if link else ""
 
         all_tasks.append({
             "title": title, "status": status, "horizon": horizon,
@@ -496,8 +504,8 @@ def task_view_json(tasks):
         if t.get("subject"):
             row["subject"] = t["subject"]
         rows.append(row)
-    # "</" escaped so a task title can never close the <script> tag
-    return json.dumps(rows, ensure_ascii=False).replace("</", "<\\/")
+    # Every "<" escaped so task text can never close or confuse the <script> tag
+    return json.dumps(rows, ensure_ascii=False).replace("<", "\\u003c")
 
 
 # ── TASK VIEWS (Focus / Urgent×Important / By client) ─────────────────────────
@@ -722,7 +730,7 @@ TASK_VIEW_JS = r"""
     // Nothing without a link (chat tasks); no Outlook search for Gmail (Whisper) tasks.
     if (!t.link || !/^https:\/\//i.test(t.link)) return '';
     var out = '', q = cleanSubject(t.subject);
-    var attrs = ' onclick="event.stopPropagation()" target="_blank" rel="noopener noreferrer"';
+    var attrs = ' target="_blank" rel="noopener noreferrer"';  // tvToggle ignores clicks on links
     out += '<a class="tv-open-email" href="' + esc(t.link) + '"' + attrs + '>Open email ↗</a>';
     if (q && !/^https:\/\/mail\.google\.com\//i.test(t.link))
       out += '<a class="tv-find-email" href="' + esc('https://outlook.office.com/mail/?query=' + encodeURIComponent(q)) + '"' + attrs + '>Find in Outlook ↗</a>';
