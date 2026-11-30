@@ -32,4 +32,5 @@ jobs:
           GDH_API_TOKEN: ${{ secrets.GDH_API_TOKEN }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GOOGLE_CREDENTIALS_JSON: ${{ secrets.GOOGLE_CREDENTIALS_JSON }}
+          BRIEFING_CALENDARS: ${{ secrets.BRIEFING_CALENDARS }}
         run: python generate.py
