@@ -733,7 +733,8 @@ TASK_VIEW_JS = r"""
     var attrs = ' target="_blank" rel="noopener noreferrer"';  // tvToggle ignores clicks on links
     out += '<a class="tv-open-email" href="' + esc(t.link) + '"' + attrs + '>Open email ↗</a>';
     if (q && !/^https:\/\/mail\.google\.com\//i.test(t.link))
-      out += '<a class="tv-find-email" href="' + esc('https://outlook.office.com/mail/?query=' + encodeURIComponent(q)) + '"' + attrs + '>Find in Outlook ↗</a>';
+      out += '<a class="tv-find-email" href="' + esc('https://outlook.office.com/mail/deeplink/search?query=' + encodeURIComponent(q)) + '"' +
+             ' data-q="' + esc(q) + '" onclick="tvCopySubject(this)"' + attrs + '>Find in Outlook ↗</a>';
     return out ? '<div class="tv-links">' + out + '</div>' : '';
   }
   function row(t, compact) {
@@ -884,6 +885,25 @@ TASK_VIEW_JS = r"""
     }
     if (t.status === 'Done') t.gone = true;
     fadeThenRender(id);
+  };
+  // Outlook on the web has no documented search link, so the subject is also put on the
+  // clipboard: if Outlook opens without searching, paste it into its search box.
+  window.tvCopySubject = function (a) {
+    var q = a.getAttribute('data-q') || '', label = 'Find in Outlook ↗';
+    function done(ok) {
+      a.textContent = ok ? 'Subject copied, paste into Outlook search (Ctrl+V)' : label;
+      setTimeout(function () { a.textContent = label; }, 6000);
+    }
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        navigator.clipboard.writeText(q).then(function () { done(true); }, function () { done(false); });
+        return;
+      }
+      var t = document.createElement('textarea');
+      t.value = q; t.setAttribute('readonly', ''); t.style.position = 'fixed'; t.style.opacity = '0';
+      document.body.appendChild(t); t.select();
+      var ok = document.execCommand('copy'); document.body.removeChild(t); done(ok);
+    } catch (err) { done(false); }
   };
   window.tvToggle = function (e, el) {
     if (e.target.closest('button, a')) return;
