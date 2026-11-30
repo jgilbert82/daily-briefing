@@ -25,10 +25,23 @@ from googleapiclient.discovery import build
 # Overdue tasks older than this are "stale" — shown collapsed, not as urgent
 STALE_AFTER_DAYS        = 7
 
-WORK_CAL_ID        = "86iqekmmn19f3b7j1r9ihepkt9ethdtc@import.calendar.google.com"
-FAMILY_CAL_ID      = "family11040178401192019419@group.calendar.google.com"
-TANIA_CAL_ID       = "tania.andreasen80@gmail.com"
-PERSONAL_CAL_ID    = "jgilbert82@gmail.com"
+# Calendar IDs come from the GitHub Actions secret BRIEFING_CALENDARS (JSON with
+# the keys work, family, tania, personal), so no addresses live in this public repo.
+def _calendar_ids():
+    raw = os.environ.get("BRIEFING_CALENDARS", "").strip()
+    try:
+        cfg = json.loads(raw) if raw else {}
+    except ValueError:
+        cfg = {}
+    missing = [k for k in ("work", "family", "tania", "personal") if not cfg.get(k)]
+    if missing:
+        raise SystemExit(
+            "BRIEFING_CALENDARS is missing or incomplete (needs JSON with keys: "
+            + ", ".join(missing) + "). Add it as a GitHub Actions secret."
+        )
+    return cfg["work"], cfg["family"], cfg["tania"], cfg["personal"]
+
+WORK_CAL_ID, FAMILY_CAL_ID, TANIA_CAL_ID, PERSONAL_CAL_ID = _calendar_ids()
 
 # Matched as a case-insensitive substring of the client name, first hit wins —
 # so longer / more specific keys must come before shorter ones.
@@ -270,11 +283,18 @@ def fetch_tasks():
         notes   = (f.get("Notes") or "").strip()
         context = (notes or msg or "")[:250] or None
 
+        # Original email (Outlook / Gmail) for the click-to-expand links; https only.
+        link    = (f.get("Original Email Link") or "").strip()
+        if not link.lower().startswith("https://"):
+            link = ""
+        subject = (f.get("Subject") or "").strip()
+
         all_tasks.append({
             "title": title, "status": status, "horizon": horizon,
             "due": due, "priority": priority, "work_type": work_type,
             "client": client, "context": context,
             "source": source, "sender": sender,
+            "link": link, "subject": subject,
             "id": rec["id"],
         })
     print(f"  {len(all_tasks)} active tasks fetched ({skipped} duplicates skipped)")
@@ -463,14 +483,19 @@ def task_view_json(tasks):
     """Tasks as JSON for the client-side task views (Focus / Matrix / By client)."""
     rows = []
     for t in tasks:
-        rows.append({
+        row = {
             "id": t["id"], "title": clean_title(t["title"]),
             "client": t["client"] or "",
             "col": client_colour(t["client"]) if t["client"] else "#94a3b8",
             "due": t["due"] or "", "pri": t["priority"] or "", "hz": t["horizon"] or "",
             "status": t["status"] or "", "wt": t["work_type"] or "",
             "src": t["source"] or "", "ctx": t["context"] or "",
-        })
+        }
+        if t.get("link"):
+            row["link"] = t["link"]
+        if t.get("subject"):
+            row["subject"] = t["subject"]
+        rows.append(row)
     # "</" escaped so a task title can never close the <script> tag
     return json.dumps(rows, ensure_ascii=False).replace("</", "<\\/")
 
@@ -533,6 +558,11 @@ TASK_VIEW_CSS = r"""
 .tv-tag.ip{border-color:var(--green);color:var(--green);}
 .tv-ctx{display:none;font-size:.7rem;color:var(--muted);margin-top:6px;line-height:1.5;border-left:2px solid var(--border);padding-left:7px;max-width:760px;}
 .tv-open .tv-ctx{display:block;}
+.tv-links{display:none;gap:12px;flex-wrap:wrap;margin-top:6px;font-size:.68rem;}
+.tv-open .tv-links{display:flex;}
+.tv-links a{color:var(--blue);text-decoration:none;border-bottom:1px solid transparent;}
+.tv-links a:hover{border-bottom-color:currentColor;}
+.tv-hero .tv-links a{color:rgba(255,255,255,.8);}
 .tv-acts{display:flex;gap:4px;align-items:center;opacity:.2;transition:opacity .15s;flex-wrap:wrap;justify-content:flex-end;}
 .tv-row:hover .tv-acts,.tv-hero li:hover .tv-acts{opacity:1;}
 .tv-gone{opacity:.12!important;pointer-events:none;}
@@ -678,8 +708,28 @@ TASK_VIEW_JS = r"""
       (t.status === 'In Progress' ? '<span class="tv-tag ip">In progress</span>' : '') +
       (t.wt ? '<span class="tv-wt">' + esc(t.wt) + '</span>' : '');
   }
+  function cleanSubject(s) {
+    var prev;
+    s = String(s || '');
+    do {
+      prev = s;
+      s = s.replace(/^\s*\[[^\]]*\]\s*/, '')
+           .replace(/^\s*(?:re|sv|vs|fw|fwd|aw|wg)\s*:\s*/i, '');
+    } while (s !== prev);
+    return s.trim();
+  }
+  function links(t) {
+    // Nothing without a link (chat tasks); no Outlook search for Gmail (Whisper) tasks.
+    if (!t.link || !/^https:\/\//i.test(t.link)) return '';
+    var out = '', q = cleanSubject(t.subject);
+    var attrs = ' onclick="event.stopPropagation()" target="_blank" rel="noopener noreferrer"';
+    out += '<a class="tv-open-email" href="' + esc(t.link) + '"' + attrs + '>Open email ↗</a>';
+    if (q && !/^https:\/\/mail\.google\.com\//i.test(t.link))
+      out += '<a class="tv-find-email" href="' + esc('https://outlook.office.com/mail/?query=' + encodeURIComponent(q)) + '"' + attrs + '>Find in Outlook ↗</a>';
+    return out ? '<div class="tv-links">' + out + '</div>' : '';
+  }
   function row(t, compact) {
-    var ctx = t.ctx ? '<div class="tv-ctx">' + esc(t.ctx) + '</div>' : '';
+    var ctx = (t.ctx ? '<div class="tv-ctx">' + esc(t.ctx) + '</div>' : '') + links(t);
     return '<div class="tv-row" data-tv-id="' + t.id + '" style="--pc:' + (PRI_COL[t.pri] || PRI_COL['']) + '">' +
       '<div class="tv-bar"></div>' +
       '<div class="tv-main" onclick="tvToggle(event,this)"><div class="tv-tt">' + esc(t.title) + '</div>' +
@@ -709,7 +759,7 @@ TASK_VIEW_JS = r"""
         top.map(function (t) {
           return '<li data-tv-id="' + t.id + '"><div class="tv-t" onclick="tvToggle(event,this)">' + esc(t.title) +
             '<span class="tv-why">' + esc(why(t)) + '</span>' +
-            (t.ctx ? '<div class="tv-ctx">' + esc(t.ctx) + '</div>' : '') + '</div>' + acts(t, true) + '</li>';
+            (t.ctx ? '<div class="tv-ctx">' + esc(t.ctx) + '</div>' : '') + links(t) + '</div>' + acts(t, true) + '</li>';
         }).join('') + '</ol></div>';
     }
     GROUPS.forEach(function (g) {
