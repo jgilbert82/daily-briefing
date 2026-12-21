@@ -2,9 +2,10 @@ name: Daily Briefing
 
 on:
   schedule:
-    # 04:00 UTC = 06:00 Copenhagen (summer/CEST)
-    # Change to '0 5 * * 1-5' for winter (CET, UTC+1)
+    # 04:00 UTC = 06:00 Copenhagen in summer (CEST), 05:00 UTC = 06:00 in winter (CET).
+    # Both run; generate.py exits early unless it is 06:xx in Copenhagen.
     - cron: '0 4 * * 1-5'
+    - cron: '0 5 * * 1-5'
   workflow_dispatch:
   repository_dispatch:
     types: [refresh-briefing]
