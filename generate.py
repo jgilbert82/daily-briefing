@@ -6,11 +6,13 @@ Publishes the page to Gilbert Data Hub (PUT /api/briefing); also writes index.ht
 
 import os
 import re
+import sys
 import time
 import json
 import requests
 import xml.etree.ElementTree as ET
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
+from zoneinfo import ZoneInfo
 import anthropic
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -57,18 +59,17 @@ CLIENT_COLOURS = {
     "CBRE IM": "#3b82f6", "CBRE Internal": "#64748b", "Personal": "#94a3b8",
 }
 
-NEWS_FEEDS = [
-    ("BBC UK", "https://feeds.bbci.co.uk/news/uk/rss.xml"),
-]
 FINANCE_FEEDS = [
     ("BBC Business", "https://feeds.bbci.co.uk/news/business/rss.xml"),
-    ("Guardian Business", "https://www.theguardian.com/uk/business/rss"),
 ]
 PALACE_FEEDS = [
     ("BBC Sport", "https://feeds.bbci.co.uk/sport/football/teams/crystal-palace/rss.xml"),
 ]
 
-COPENHAGEN = timezone(timedelta(hours=2))  # CEST summer
+COPENHAGEN = ZoneInfo("Europe/Copenhagen")  # CET in winter, CEST in summer
+
+# Preview: --dry-run or DRY_RUN=1 does everything but publish_briefing().
+DRY_RUN = "--dry-run" in sys.argv[1:] or os.environ.get("DRY_RUN") == "1"
 
 
 # ── HELPERS ───────────────────────────────────────────────────────────────────
@@ -157,10 +158,11 @@ def get_calendar_service():
 def fetch_cal_events(service, cal_id, date_str):
     """Fetch all events for a calendar on a given date (YYYY-MM-DD)."""
     try:
+        day = date.fromisoformat(date_str)
         result = service.events().list(
             calendarId=cal_id,
-            timeMin=date_str + "T00:00:00+02:00",
-            timeMax=date_str + "T23:59:59+02:00",
+            timeMin=datetime.combine(day, dtime(0, 0, 0), COPENHAGEN).isoformat(),
+            timeMax=datetime.combine(day, dtime(23, 59, 59), COPENHAGEN).isoformat(),
             singleEvents=True,
             orderBy="startTime",
             maxResults=20,
@@ -303,6 +305,7 @@ def fetch_tasks():
             "client": client, "context": context,
             "source": source, "sender": sender,
             "link": link, "subject": subject,
+            "created_at": rec.get("created_at") or f.get("created_at") or rec.get("createdTime") or "",
             "id": rec["id"],
         })
     print(f"  {len(all_tasks)} active tasks fetched ({skipped} duplicates skipped)")
@@ -340,6 +343,17 @@ def bucket_tasks(tasks, today_str):
     for b in [today_tasks, waiting, this_week, later]:
         b.sort(key=sk)
     return overdue, today_tasks, waiting, this_week, later
+
+
+def created_within(task, hours, now):
+    """True if the task's created_at (ISO 8601) is within the last `hours` of `now`."""
+    try:
+        created = datetime.fromisoformat(task.get("created_at") or "")
+    except ValueError:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return now - timedelta(hours=hours) <= created <= now
 
 
 def days_late(due, today_str):
@@ -432,12 +446,19 @@ def generate_summary(overdue, today_tasks, waiting, this_week, work_days, today_
     for attempt in range(4):
         try:
             msg = client.messages.create(
-                model="claude-opus-4-5",
+                model="claude-sonnet-5-5",
                 max_tokens=450,
+                # No thinking, as before: on this model thinking is on by default and
+                # would count against the 450-token cap.
+                thinking={"type": "between_tools"},
                 system=system_prompt,
                 messages=[{"role": "user", "content": task_text}],
             )
-            return msg.content[0].text.strip()
+            text = "".join(b.text for b in msg.content if b.type == "text").strip()
+            if text:
+                return text
+            print(f"  Claude returned no text (stop_reason={msg.stop_reason}) — using fallback")
+            break
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as e:
             wait = 5 * (2 ** attempt)
             print(f"  Claude API error ({type(e).__name__}), attempt {attempt + 1}/4 — retrying in {wait}s")
@@ -488,7 +509,7 @@ def due_badge_html(due, today_str):
     return f'<span class="badge upcoming">{fmt_date(due)}</span>'
 
 def task_view_json(tasks):
-    """Tasks as JSON for the client-side task views (Focus / Matrix / By client)."""
+    """Tasks as JSON for the client-side task views (Focus / By client)."""
     rows = []
     for t in tasks:
         row = {
@@ -508,9 +529,9 @@ def task_view_json(tasks):
     return json.dumps(rows, ensure_ascii=False).replace("<", "\\u003c")
 
 
-# ── TASK VIEWS (Focus / Urgent×Important / By client) ─────────────────────────
+# ── TASK VIEWS (Focus / By client) ─────────────────────────────────────────────
 # Plain (non-f) strings, interpolated into build_html — so single braces here.
-# Rendering is client-side from the TASKS JSON so the three views, the client
+# Rendering is client-side from the TASKS JSON so the two views, the client
 # filter and the search share one dataset, and Done / defer / edit can move a
 # task between groups without a rebuild.
 
@@ -576,17 +597,9 @@ TASK_VIEW_CSS = r"""
 .tv-gone{opacity:.12!important;pointer-events:none;}
 .tv-empty{font-size:.74rem;color:var(--muted);font-style:italic;padding:10px 0;}
 
-.tv-mx{display:grid;grid-template-columns:22px 1fr 1fr;gap:10px;}
-.tv-ax{font:600 .55rem 'DM Sans',sans-serif;letter-spacing:2px;text-transform:uppercase;color:var(--muted);display:flex;align-items:center;justify-content:center;}
-.tv-ax.v{writing-mode:vertical-rl;transform:rotate(180deg);}
-.tv-q{border:1px solid var(--border);background:var(--card);display:flex;flex-direction:column;max-height:440px;}
-.tv-q-h{padding:9px 12px;border-bottom:3px solid var(--qc);display:flex;justify-content:space-between;align-items:baseline;}
-.tv-q-h b{font-family:'Playfair Display',serif;font-size:1rem;}
-.tv-q-h span{font-size:.62rem;color:var(--muted);}
-.tv-q-h .n{font-family:'Playfair Display',serif;font-size:1.3rem;color:var(--qc);}
-.tv-q .tv-rows,.tv-col .tv-rows{overflow:auto;}
-.tv-q .tv-row,.tv-col .tv-row{grid-template-columns:4px 1fr;}
-.tv-q .tv-acts,.tv-col .tv-acts{justify-content:flex-start;margin-top:5px;}
+.tv-col .tv-rows{overflow:auto;}
+.tv-col .tv-row{grid-template-columns:4px 1fr;}
+.tv-col .tv-acts{justify-content:flex-start;margin-top:5px;}
 .tv-legend{display:flex;gap:14px;font-size:.64rem;color:var(--muted);margin:-4px 0 12px;flex-wrap:wrap;}
 .tv-legend i{display:inline-block;width:9px;height:9px;margin-right:4px;vertical-align:-1px;}
 
@@ -600,7 +613,6 @@ TASK_VIEW_CSS = r"""
 .tv-col .tv-cli{display:none;}
 
 @media(max-width:760px){
-  .tv-mx{grid-template-columns:1fr;}.tv-ax{display:none;}
   .tv-row{grid-template-columns:4px 1fr;}.tv-row>.tv-acts{grid-column:2;justify-content:flex-start;}
   .tv-toolbar input{margin-left:0;width:100%;}
   .tv-hero li{flex-wrap:wrap;}
@@ -660,7 +672,6 @@ TASK_VIEW_JS = r"""
     TASKS.forEach(function (t) {
       t.zone = zoneOf(t);
       t.score = score(t);
-      t.urgent = t.zone === 'today' || t.zone === 'slipping' || (t.zone === 'stale' && t.pri === 'High');
     });
   }
   function live() { return TASKS.filter(function (t) { return !t.gone; }); }
@@ -787,28 +798,6 @@ TASK_VIEW_JS = r"""
     document.getElementById('tv-focus').innerHTML = h || '<div class="tv-empty">Nothing matches.</div>';
   }
 
-  function renderMatrix() {
-    var v = visible().filter(function (t) { return t.zone !== 'waiting'; });
-    var Q = [
-      ['Do first', 'urgent + High priority',  function (t) { return t.urgent && t.pri === 'High'; },  '#c8502a'],
-      ['Quick wins / delegate', 'urgent, not High', function (t) { return t.urgent && t.pri !== 'High'; }, '#b08a20'],
-      ['Schedule', 'High, not urgent',         function (t) { return !t.urgent && t.pri === 'High'; }, '#2563eb'],
-      ['Park it', 'neither',                   function (t) { return !t.urgent && t.pri !== 'High'; }, '#94a3b8']
-    ];
-    function q(d) {
-      var list = v.filter(d[2]).sort(byScore);
-      return '<div class="tv-q" style="--qc:' + d[3] + '"><div class="tv-q-h"><div><b>' + d[0] + '</b><br><span>' +
-        d[1] + '</span></div><div class="n">' + list.length + '</div></div><div class="tv-rows">' +
-        (list.map(function (t) { return row(t, true); }).join('') || '<div class="tv-empty" style="padding:10px 12px">Empty</div>') +
-        '</div></div>';
-    }
-    document.getElementById('tv-matrix').innerHTML =
-      '<div class="tv-legend"><span>Urgent = due today or late (stale items only if High)</span><span>Important = Priority High</span><span>Waiting tasks excluded</span></div>' +
-      '<div class="tv-mx"><div></div><div class="tv-ax">Important</div><div class="tv-ax">Less important</div>' +
-      '<div class="tv-ax v">Urgent</div>' + q(Q[0]) + q(Q[1]) +
-      '<div class="tv-ax v">Not urgent</div>' + q(Q[2]) + q(Q[3]) + '</div>';
-  }
-
   function renderClient() {
     var v = visible(), by = {}, order;
     v.forEach(function (t) { var c = t.client || 'No client'; (by[c] = by[c] || []).push(t); });
@@ -853,7 +842,7 @@ TASK_VIEW_JS = r"""
   }
   function renderViews() {
     prep();
-    renderFocus(); renderMatrix(); renderClient();
+    renderFocus(); renderClient();
     var l = live();
     var now = l.filter(function (t) { return t.zone === 'today' || t.zone === 'slipping'; }).length;
     var stale = l.filter(function (t) { return t.zone === 'stale'; }).length;
@@ -1059,72 +1048,22 @@ def render_news_panel(title, icon, items):
 </div>'''
 
 
-# ── CLIENT SUMMARY ────────────────────────────────────────────────────────────
-
-def render_client_summary(tasks, today_str):
-    from collections import defaultdict
-    data = defaultdict(lambda: {"total":0,"overdue":0,"today":0,"waiting":0,"high":0})
-    for t in tasks:
-        c = t.get("client") or "No client"
-        data[c]["total"] += 1
-        if t["status"] == "Waiting":
-            data[c]["waiting"] += 1
-        due = t.get("due") or ""
-        if due and due < today_str:
-            data[c]["overdue"] += 1
-        elif due == today_str:
-            data[c]["today"] += 1
-        if t.get("priority") == "High":
-            data[c]["high"] += 1
-
-    rows = sorted(data.items(), key=lambda x: -x[1]["total"])
-
-    def pill(label, val, col):
-        if not val:
-            return ""
-        return f'<span class="cs-pill" style="background:{col}18;color:{col};border-color:{col}44">{label} {val}</span>'
-
-    html = ""
-    for name, d in rows:
-        col  = client_colour(name)
-        pills = ""
-        if d["overdue"]: pills += pill("Overdue", d["overdue"], "#c8502a")
-        if d["today"]:   pills += pill("Today",   d["today"],   "#b08a20")
-        if d["waiting"]: pills += pill("Waiting", d["waiting"], "#7a7468")
-        html += (
-            f'<div class="cs-row">'
-            f'<div class="cs-name" style="color:{col}">{esc(name)}</div>'
-            f'<div class="cs-pills">{pills}</div>'
-            f'<div class="cs-total" style="color:{col}">{d["total"]}</div>'
-            f'</div>'
-        )
-    count = len([r for r in rows if r[0] != "No client"])
-    return f'''<div class="client-summary">
-  <button class="cs-toggle" onclick="toggleCS()" id="cs-btn">
-    <span>▸ Clients ({count})</span><span class="cs-hint">click to expand</span>
-  </button>
-  <div class="cs-body" id="cs-body" style="display:none">
-    <div class="cs-header"><span>Client</span><span></span><span>Open</span></div>
-    {html}
-  </div>
-</div>'''
-
-
 # ── HTML BUILD ────────────────────────────────────────────────────────────────
 
 def build_html(overdue, today_tasks, waiting, this_week, later, summary,
                work_days, family_events, today_str, client_names,
-               news_items, finance_items, palace_items):
+               finance_items, palace_items):
     today_display  = datetime.strptime(today_str, "%Y-%m-%d").strftime("%A %-d %B %Y")
-    generated_time = datetime.utcnow().strftime("%H:%M UTC")
+    now            = datetime.now(COPENHAGEN)
+    generated_time = now.strftime("%H:%M")
     all_tasks      = overdue + today_tasks + waiting + this_week + later
     total          = len(all_tasks)
+    new_since_yesterday = sum(1 for t in all_tasks if created_within(t, 24, now))
     # Client is a single-select picklist, so the editor just needs names.
     clients_json = json.dumps(client_names)
 
     # Sections
     summary_html    = format_summary_html(summary)
-    client_sum_html = render_client_summary(all_tasks, today_str)
 
     # Work calendar cols (today + next 2 days)
     today    = date.fromisoformat(today_str)
@@ -1135,13 +1074,12 @@ def build_html(overdue, today_tasks, waiting, this_week, later, summary,
         day_cols += render_work_day_col(d, events, today_str)
 
     family_html  = render_family_panel(family_events, today_str)
-    news_html    = render_news_panel("UK Headlines", "📰", news_items)
     finance_html = render_news_panel("Property & Finance", "📈", finance_items)
     palace_html  = render_news_panel("Crystal Palace", "🦅", palace_items)
 
     tasks_json      = task_view_json(all_tasks)
     client_col_json = json.dumps({n: client_colour(n) for n in client_names}, ensure_ascii=False)
-    slipping, stale = split_overdue(overdue, today_str)
+    slipping, _     = split_overdue(overdue, today_str)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -1179,20 +1117,6 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
 .stat strong{{font-family:'Playfair Display',serif;font-size:1.5rem;display:block;line-height:1;color:var(--paper);}}
 .stat span{{font-size:.55rem;letter-spacing:2.5px;text-transform:uppercase;color:rgba(255,255,255,.3);}}
 .stat.red strong{{color:#e07a5a;}}.stat.gold strong{{color:#d4aa50;}}.stat.blue strong{{color:#93c5fd;}}.stat.green strong{{color:#86efac;}}
-
-/* ── CLIENT SUMMARY ── */
-.client-summary{{background:var(--cream);border-bottom:1px solid var(--border);}}
-.cs-toggle{{width:100%;background:none;border:none;padding:9px 40px;display:flex;align-items:center;justify-content:space-between;cursor:pointer;font-size:.58rem;letter-spacing:2.5px;text-transform:uppercase;font-weight:600;color:var(--ink);transition:background .15s;text-align:left;}}
-.cs-toggle:hover{{background:rgba(0,0,0,.03);}}
-.cs-hint{{font-size:.55rem;letter-spacing:1px;color:var(--muted);font-weight:400;text-transform:none;}}
-.cs-body{{padding:8px 40px 12px;}}
-.cs-header{{display:grid;grid-template-columns:160px 1fr 36px;font-size:.52rem;letter-spacing:2px;text-transform:uppercase;color:var(--muted);padding:4px 0;border-bottom:1px solid var(--border);margin-bottom:3px;}}
-.cs-row{{display:grid;grid-template-columns:160px 1fr 36px;align-items:center;padding:4px 0;border-bottom:1px solid rgba(0,0,0,.04);}}
-.cs-row:last-child{{border-bottom:none;}}
-.cs-name{{font-size:.7rem;font-weight:600;}}
-.cs-pills{{display:flex;gap:4px;flex-wrap:wrap;}}
-.cs-pill{{font-size:.5rem;letter-spacing:.8px;text-transform:uppercase;font-weight:600;padding:1px 5px;border:1px solid;border-radius:2px;}}
-.cs-total{{font-family:'Playfair Display',serif;font-size:.9rem;text-align:right;}}
 
 /* ── AI STRIP ── */
 .ai-strip{{background:var(--cream);border-bottom:2px solid var(--border);padding:16px 40px;display:flex;gap:20px;align-items:flex-start;}}
@@ -1351,7 +1275,7 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
   .dash-sidebar{{border-top:1px solid var(--border);background:var(--paper);}}
   .day-cols{{grid-template-columns:1fr;}}
   .task-grid{{grid-template-columns:1fr;}}
-  .masthead,.stats-bar,.ai-strip,.dash-main,.dash-sidebar,.cs-toggle,.cs-body{{padding-left:20px;padding-right:20px;}}
+  .masthead,.stats-bar,.ai-strip,.dash-main,.dash-sidebar{{padding-left:20px;padding-right:20px;}}
   #my-day-panel{{width:calc(100vw - 32px);right:16px;bottom:16px;}}
   #my-day-panel.collapsed{{width:140px;}}
 }}
@@ -1378,11 +1302,8 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
   <div class="stat gold"><strong>{len(today_tasks)}</strong><span>Today</span></div>
   <div class="stat"><strong>{len(waiting)}</strong><span>Waiting</span></div>
   <div class="stat blue"><strong>{len(this_week)}</strong><span>This Week</span></div>
-  <div class="stat"><strong>{len(stale)}</strong><span>Stale</span></div>
-  <div class="stat"><strong>{total}</strong><span>Total Open</span></div>
+  <div class="stat green"><strong>{new_since_yesterday}</strong><span>New since yesterday</span></div>
 </div>
-
-{client_sum_html}
 
 <div class="ai-strip">
   <div class="ai-label">✦ AI<br>Briefing</div>
@@ -1404,14 +1325,12 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
       <div class="tv-head">
         <div class="tv-tabs">
           <button class="tv-tab on" data-v="focus">Focus</button>
-          <button class="tv-tab" data-v="matrix">Urgent × Important</button>
           <button class="tv-tab" data-v="client">By client</button>
         </div>
         <div class="tv-totals" id="tv-totals"></div>
       </div>
       <div class="tv-toolbar" id="tv-toolbar"></div>
       <div class="tv-view on" id="tv-focus"></div>
-      <div class="tv-view" id="tv-matrix"></div>
       <div class="tv-view" id="tv-client"></div>
     </section>
 
@@ -1429,7 +1348,6 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
     </div>
 
     <!-- News -->
-    {news_html}
     {finance_html}
     {palace_html}
 
@@ -1807,16 +1725,6 @@ body{{font-family:'DM Sans',sans-serif;background:var(--paper);color:var(--ink);
     }});
   }}
 
-  function toggleCS() {{
-    var body = document.getElementById('cs-body');
-    var btn  = document.getElementById('cs-btn');
-    var open = body.style.display === 'none';
-    body.style.display = open ? 'block' : 'none';
-    var span = btn.querySelector('span');
-    span.textContent = (open ? '▾ ' : '▸ ') + span.textContent.slice(2);
-    btn.querySelector('.cs-hint').textContent = open ? 'click to collapse' : 'click to expand';
-  }}
-
   function triggerRefresh() {{
     var btn = document.getElementById('refresh-btn');
     if (btn.classList.contains('spinning')) return;
@@ -1870,7 +1778,25 @@ def publish_briefing(html):
 
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
+def off_hour_scheduled_run(now=None):
+    """True for a scheduled run outside the 06:xx Copenhagen hour.
+
+    The workflow is scheduled at both 04:00 and 05:00 UTC so that one of them is
+    06:00 in Copenhagen in winter (CET) and in summer (CEST); the other exits here.
+    workflow_dispatch, repository_dispatch and local runs always proceed.
+    """
+    if os.environ.get("GITHUB_EVENT_NAME") != "schedule":
+        return False
+    now = (now or datetime.now(COPENHAGEN)).astimezone(COPENHAGEN)
+    return now.hour != 6
+
+
 if __name__ == "__main__":
+    if off_hour_scheduled_run():
+        print(f"Scheduled run at {datetime.now(COPENHAGEN):%H:%M} Copenhagen time, "
+              f"not 06:xx: skipping (the other scheduled run covers today)")
+        raise SystemExit(0)
+
     today_str = date.today().isoformat()
     print(f"\n{'='*60}")
     print(f"Daily Dashboard — {today_str}")
@@ -1892,7 +1818,6 @@ if __name__ == "__main__":
     work_days, family_events = fetch_all_calendar_data(today_str)
 
     print("\nFetching headlines...")
-    news_items    = fetch_headlines(NEWS_FEEDS, per_feed=5)
     finance_items = fetch_headlines(FINANCE_FEEDS, per_feed=3)
     palace_items  = fetch_headlines(PALACE_FEEDS, per_feed=4)
 
@@ -1903,13 +1828,16 @@ if __name__ == "__main__":
     print("\nBuilding HTML...")
     html = build_html(overdue, today_tasks, waiting, this_week, later, summary,
                       work_days, family_events, today_str, client_names,
-                      news_items, finance_items, palace_items)
+                      finance_items, palace_items)
 
     # Kept locally for debugging (e.g. as an Actions artifact); no longer committed.
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(html)
     print(f"  index.html written ({len(html):,} bytes)")
 
-    print("\nPublishing to Gilbert Data Hub...")
-    publish_briefing(html)
+    if DRY_RUN:
+        print("\nDry run: not publishing (open index.html to preview)")
+    else:
+        print("\nPublishing to Gilbert Data Hub...")
+        publish_briefing(html)
     print(f"{'='*60}\n")
