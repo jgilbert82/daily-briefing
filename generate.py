@@ -934,18 +934,14 @@ TASK_VIEW_JS = r"""
     })();
   };
 
-  // ── tabs (remembered per browser) ──
+  // ── tabs (the page always opens on Focus) ──
   function showTab(v) {
     document.querySelectorAll('.tv-tab').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-v') === v); });
     document.querySelectorAll('.tv-view').forEach(function (x) { x.classList.toggle('on', x.id === 'tv-' + v); });
-    try { localStorage.setItem('tvTab', v); } catch (e) {}
   }
   document.querySelectorAll('.tv-tab').forEach(function (b) {
     b.onclick = function () { showTab(b.getAttribute('data-v')); };
   });
-  var saved = null;
-  try { saved = localStorage.getItem('tvTab'); } catch (e) {}
-  if (saved && document.getElementById('tv-' + saved)) showTab(saved);
 
   render();
 })();
