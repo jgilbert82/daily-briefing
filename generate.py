@@ -445,17 +445,23 @@ def generate_summary(overdue, today_tasks, waiting, this_week, work_days, today_
 
     for attempt in range(4):
         try:
-            msg = client.messages.create(
+            msg = client.beta.messages.create(
                 model="claude-sonnet-5-5",
                 max_tokens=450,
                 # No thinking, as before: on this model thinking is on by default and
                 # would count against the 450-token cap.
                 thinking={"type": "between_tools"},
+                # If the model declines, the API retries on Anthropic's recommended
+                # fallback model within the same call.
+                betas=["server-side-fallback-2026-07-01"],
+                fallbacks="default",
                 system=system_prompt,
                 messages=[{"role": "user", "content": task_text}],
             )
             text = "".join(b.text for b in msg.content if b.type == "text").strip()
             if text:
+                if msg.model != "claude-sonnet-5-5":
+                    print(f"  Summary written by fallback model {msg.model}")
                 return text
             print(f"  Claude returned no text (stop_reason={msg.stop_reason}) — using fallback")
             break
